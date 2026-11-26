@@ -27,18 +27,18 @@ def scan():
     data = request.json or {}
     domain = data.get('domain')
     tier = data.get('tier', 'scout').strip().lower()
-   
+
     if not domain:
         return jsonify({'error': 'Missing required parameter: domain'}), 400
-   
+
     limits = {'scout': 20, 'radar': 100, 'sentinel': 500}
     limit = limits.get(tier, 20)
-   
+
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    
+
     env = os.environ.copy()
     env["TERM"] = "xterm-256color"
-   
+
     cmd = [
         "python3",
         "core_engine/recon_pipeline.py",
@@ -46,15 +46,15 @@ def scan():
         "--limit", str(limit),
         "--tier", str(tier)
     ]
-   
+
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=25)
     except subprocess.TimeoutExpired:
         return jsonify({'error': 'Scan execution timed out on the server.'}), 504
-   
+
     pdf_filename = f"{domain}_executive_risk_report.pdf"
     pdf_path = os.path.join(base_dir, "core_engine", "data_outputs", pdf_filename)
-    
+
     if os.path.exists(pdf_path):
         return send_file(pdf_path, mimetype='application/pdf', as_attachment=True, download_name=pdf_filename)
     else:
@@ -73,23 +73,23 @@ def scan():
 @app.route('/download', methods=['GET', 'POST'])
 def download():
     domain = request.args.get('domain') or (request.json or {}).get('domain')
-    
+
     if not domain:
         return jsonify({'error': 'Missing required parameter: domain'}), 400
-        
+
     base_dir = os.path.dirname(os.path.abspath(__file__))
     outputs_dir = os.path.join(base_dir, "core_engine", "data_outputs")
-    
+
     if not os.path.exists(outputs_dir):
         return jsonify({'error': 'Data outputs directory not found'}), 504
-    
+
     matched_filename = f"{domain}_executive_risk_report.pdf"
     pdf_path = os.path.join(outputs_dir, matched_filename)
-    
+
     if os.path.exists(pdf_path):
         with open(pdf_path, "rb") as f:
             encoded_pdf = base64.b64encode(f.read()).decode('utf-8')
-            
+
         return jsonify({
             'data': encoded_pdf,
             'contentType': 'application/pdf',
@@ -106,6 +106,25 @@ def download():
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 live_webhook_secret = os.getenv("LIVE_STRIPE_WEBHOOK_SECRET")
 test_webhook_secret = os.getenv("TEST_STRIPE_WEBHOOK_SECRET")
+
+PRICE_TO_TIER = {
+    price_id: tier
+    for tier, price_id in {
+        "scout": os.getenv("STRIPE_PRICE_SCOUT"),
+        "radar": os.getenv("STRIPE_PRICE_RADAR"),
+        "sentinel": os.getenv("STRIPE_PRICE_SENTINEL"),
+    }.items()
+    if price_id
+}
+
+
+def _extract_tier_from_subscription(subscription):
+    items = subscription.get("items", {}).get("data", [])
+    if not items:
+        return "unknown"
+    price_id = items[0].get("price", {}).get("id")
+    return PRICE_TO_TIER.get(price_id, price_id or "unknown")
+
 
 @app.route('/create-checkout-session', methods=['POST'])
 def create_checkout_session():
@@ -151,7 +170,7 @@ def stripe_webhook():
 
     event = None
     secrets = [s for s in [live_webhook_secret, test_webhook_secret] if s]
-    
+
     for secret in secrets:
         try:
             event = stripe.Webhook.construct_event(payload, sig_header, secret)
@@ -169,45 +188,33 @@ def stripe_webhook():
 
     if event_type == 'checkout.session.completed':
         customer_email = data_object.get('customer_email') or data_object.get('customer_details', {}).get('email')
-        print(f" [+] Successful checkout for: {customer_email}")
-        
+        print(f" [+] Successful checkout for: {customer_email} (customer: {data_object.get('customer')})")
+
     elif event_type == 'customer.subscription.updated':
-        print(f" [+] Subscription updated: {data_object.get('id')}")
-        
+        tier = _extract_tier_from_subscription(data_object)
+        status = data_object.get('status')
+        cancel_at_period_end = data_object.get('cancel_at_period_end')
+        cancel_at = data_object.get('cancel_at')
+        print(
+            f" [+] Subscription updated: {data_object.get('id')} | "
+            f"tier={tier} | status={status} | "
+            f"cancel_at_period_end={cancel_at_period_end} | cancel_at={cancel_at}"
+        )
+
     elif event_type == 'customer.subscription.deleted':
-        print(f" [+] Subscription deleted/cancelled: {data_object.get('id')}")
+        tier = _extract_tier_from_subscription(data_object)
+        print(f" [+] Subscription deleted/cancelled: {data_object.get('id')} | tier={tier}")
 
     return jsonify({"status": "success"}), 200
 
+
+# =====================================================================
+# STRIPE BILLING PORTAL ROUTE
+# =====================================================================
+
 @app.route('/create-portal-session', methods=['POST'])
 def create_portal_session():
-    data = request.get_json() or {}
-    email = data.get('email')
-    
-    if not email:
-        return jsonify({"error": "Email is required"}), 400
-        
-    try:
-        # Find customer by email in Stripe, or create one if missing
-        customers = stripe.Customer.list(email=email, limit=1).data
-        if customers:
-            customer_id = customers[0].id
-        else:
-            new_customer = stripe.Customer.create(email=email)
-            customer_id = new_customer.id
-            
-        # Create Stripe Billing Portal session
-        portal_session = stripe.billing_portal.Session.create(
-            customer=customer_id,
-            return_url="https://angelldataintelligence--shadow-scanner.retool.app",
-        )
-        return jsonify({"url": portal_session.url})
-        
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-        
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
+    expected_key = os.getenv("INTERNAL_API_KEY")
+    if expected_key:
+        provided_key = request.headers.get("X-API-Key")
+        if provided_key != expected_key:
