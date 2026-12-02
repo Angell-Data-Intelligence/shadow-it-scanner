@@ -218,3 +218,4 @@ def create_portal_session():
     if expected_key:
         provided_key = request.headers.get("X-API-Key")
         if provided_key != expected_key:
+            return jsonify({"error": "Unauthorized"}), 401
