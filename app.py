@@ -219,3 +219,31 @@ def create_portal_session():
         provided_key = request.headers.get("X-API-Key")
         if provided_key != expected_key:
             return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.get_json() or {}
+    email = (data.get('email') or '').strip()
+
+    if not email:
+        return jsonify({"error": "Email is required"}), 400
+
+    try:
+        customers = stripe.Customer.list(email=email, limit=1).data
+        if customers:
+            customer_id = customers[0].id
+        else:
+            new_customer = stripe.Customer.create(email=email)
+            customer_id = new_customer.id
+
+        portal_session = stripe.billing_portal.Session.create(
+            customer=customer_id,
+            return_url="https://angelldataintelligence--shadow-scanner.retool.app",
+        )
+        return jsonify({"url": portal_session.url}), 200
+
+    except Exception as e:
+        print("STRIPE PORTAL ERROR:", traceback.format_exc())
+        return jsonify({"error": str(e)}), 500
+
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
