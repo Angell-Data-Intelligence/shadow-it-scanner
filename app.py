@@ -1,111 +1,184 @@
+import base64
 import os
 import subprocess
-from flask import Flask, request, jsonify, send_file
-import stripe
-import base64
 import traceback
+from urllib.parse import urlparse
 
+from flask import Flask, jsonify, request, send_file
+import redis
+import stripe
 
 app = Flask(__name__)
+
+# =====================================================================
+# REDIS CONNECTION POOL (TICKET #9 - BOUNDED BELOW 18 MAX CONNECTIONS)
+# =====================================================================
+
+REDIS_URL = os.getenv("REDIS_URL")
+redis_pool = None
+redis_client = None
+
+if REDIS_URL:
+    pool_kwargs = {
+        "max_connections": 10,
+        "socket_timeout": 5,
+        "socket_connect_timeout": 5,
+        "retry_on_timeout": True,
+    }
+    if REDIS_URL.startswith("rediss://"):
+        pool_kwargs["ssl_cert_reqs"] = None
+    redis_pool = redis.ConnectionPool.from_url(REDIS_URL, **pool_kwargs)
+    redis_client = redis.Redis(connection_pool=redis_pool)
+
+
+def _get_stripe_key() -> str | None:
+    return os.getenv("STRIPE_SECRET_KEY") or stripe.api_key
+
+
+def _to_plain_dict(obj) -> dict:
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "to_dict"):
+        return obj.to_dict()
+    return dict(obj)
+
 
 # =====================================================================
 # HEALTH CHECK ROUTE
 # =====================================================================
 
-@app.route('/', methods=['GET'])
-@app.route('/health', methods=['GET'])
+@app.route("/", methods=["GET"])
+@app.route("/health", methods=["GET"])
 def health_check():
-    return jsonify({"status": "healthy", "service": "Angell Data Intelligence API"}), 200
+    redis_ok = False
+    if redis_client:
+        try:
+            redis_ok = bool(redis_client.ping())
+        except Exception:
+            redis_ok = False
+    return jsonify({
+        "status": "healthy",
+        "service": "Angell Data Intelligence API",
+        "redis_connected": redis_ok,
+    }), 200
 
 
 # =====================================================================
-# SCAN ROUTE
+# SCAN ROUTE (WITH REDIS CONCURRENCY GUARD & SAFE PATH HANDLING)
 # =====================================================================
 
-@app.route('/scan', methods=['POST'])
+@app.route("/scan", methods=["POST"])
 def scan():
     data = request.json or {}
-    domain = data.get('domain')
-    tier = data.get('tier', 'scout').strip().lower()
+    domain = (data.get("domain") or "").strip()
+    tier = (data.get("tier") or "scout").strip().lower()
 
     if not domain:
-        return jsonify({'error': 'Missing required parameter: domain'}), 400
+        return jsonify({"error": "Missing required parameter: domain"}), 400
 
-    limits = {'scout': 20, 'radar': 100, 'sentinel': 500}
+    limits = {"scout": 20, "radar": 100, "sentinel": 500}
     limit = limits.get(tier, 20)
 
-    base_dir = os.path.dirname(os.path.abspath(__file__))
+    # Cap simultaneous recon subprocesses across workers using Redis lock/counter
+    scan_lock_key = "adi:active_scans"
+    max_concurrent_scans = 2
+    acquired_slot = False
 
+    if redis_client:
+        try:
+            current = redis_client.incr(scan_lock_key)
+            redis_client.expire(scan_lock_key, 60)
+            if current > max_concurrent_scans:
+                redis_client.decr(scan_lock_key)
+                return jsonify({
+                    "error": "Scanner capacity reached. Please retry in a few seconds."
+                }), 429
+            acquired_slot = True
+        except Exception as e:
+            print(f"[!] Redis scan guard warning: {e}")
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
     env = os.environ.copy()
     env["TERM"] = "xterm-256color"
 
     cmd = [
         "python3",
         "core_engine/recon_pipeline.py",
-        "--target", str(domain),
+        "--target", domain,
         "--limit", str(limit),
-        "--tier", str(tier)
+        "--tier", tier,
     ]
 
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=25)
     except subprocess.TimeoutExpired:
-        return jsonify({'error': 'Scan execution timed out on the server.'}), 504
+        return jsonify({"error": "Scan execution timed out on the server."}), 504
+    finally:
+        if redis_client and acquired_slot:
+            try:
+                val = redis_client.decr(scan_lock_key)
+                if val < 0:
+                    redis_client.set(scan_lock_key, 0)
+            except Exception:
+                pass
 
     pdf_filename = f"{domain}_executive_risk_report.pdf"
     pdf_path = os.path.join(base_dir, "core_engine", "data_outputs", pdf_filename)
 
     if os.path.exists(pdf_path):
-        return send_file(pdf_path, mimetype='application/pdf', as_attachment=True, download_name=pdf_filename)
-    else:
-        print(f"SUBPROCESS FAILED:\nSTDOUT: {result.stdout}\nSTDERR: {result.stderr}")
-        return jsonify({
-            'error': 'Scan failed to generate PDF',
-            'stdout': result.stdout,
-            'debug': result.stderr
-        }), 500
+        return send_file(
+            pdf_path,
+            mimetype="application/pdf",
+            as_attachment=True,
+            download_name=pdf_filename,
+        )
+
+    print(f"SUBPROCESS FAILED:\nSTDOUT: {result.stdout}\nSTDERR: {result.stderr}")
+    return jsonify({
+        "error": "Scan failed to generate PDF",
+        "stdout": result.stdout,
+        "debug": result.stderr,
+    }), 500
 
 
 # =====================================================================
 # DOWNLOAD ROUTE
 # =====================================================================
 
-@app.route('/download', methods=['GET', 'POST'])
+@app.route("/download", methods=["GET", "POST"])
 def download():
-    domain = request.args.get('domain') or (request.json or {}).get('domain')
+    domain = (request.args.get("domain") or (request.json or {}).get("domain") or "").strip()
 
     if not domain:
-        return jsonify({'error': 'Missing required parameter: domain'}), 400
+        return jsonify({"error": "Missing required parameter: domain"}), 400
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
     outputs_dir = os.path.join(base_dir, "core_engine", "data_outputs")
 
     if not os.path.exists(outputs_dir):
-        return jsonify({'error': 'Data outputs directory not found'}), 504
+        return jsonify({"error": "Data outputs directory not found"}), 404
 
     matched_filename = f"{domain}_executive_risk_report.pdf"
     pdf_path = os.path.join(outputs_dir, matched_filename)
 
     if os.path.exists(pdf_path):
         with open(pdf_path, "rb") as f:
-            encoded_pdf = base64.b64encode(f.read()).decode('utf-8')
+            encoded_pdf = base64.b64encode(f.read()).decode("utf-8")
 
         return jsonify({
-            'data': encoded_pdf,
-            'contentType': 'application/pdf',
-            'filename': matched_filename
+            "data": encoded_pdf,
+            "contentType": "application/pdf",
+            "filename": matched_filename,
         }), 200
-    else:
-        return jsonify({'error': f'Report PDF for {domain} not found. Please run a scan first.'}), 404
+
+    return jsonify({"error": f"Report PDF for {domain} not found. Please run a scan first."}), 404
 
 
 # =====================================================================
 # STRIPE CONFIGURATION & CHECKOUT SESSION ROUTE
 # =====================================================================
-
-stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
-live_webhook_secret = os.getenv("LIVE_STRIPE_WEBHOOK_SECRET")
-test_webhook_secret = os.getenv("TEST_STRIPE_WEBHOOK_SECRET")
 
 PRICE_TO_TIER = {
     price_id: tier
@@ -118,62 +191,65 @@ PRICE_TO_TIER = {
 }
 
 
-def _extract_tier_from_subscription(subscription):
-    sub_dict = subscription.to_dict() if hasattr(subscription, "to_dict") else dict(subscription)
-    items = (sub_dict.get("items") or {}).get("data") or []
-    price_ids = []
+def _extract_tier_from_subscription(subscription) -> str | None:
+    sub_dict = _to_plain_dict(subscription)
+    items = ((sub_dict.get("items") or {}).get("data")) or []
     for item in items:
-        price = (item or {}).get("price") or {}
-        if price.get("id"):
-            price_ids.append(price["id"])
-    # keep the rest of your tier-matching logic below using price_ids
+        item_dict = _to_plain_dict(item)
+        price = _to_plain_dict(item_dict.get("price"))
+        price_id = price.get("id")
+        if price_id and price_id in PRICE_TO_TIER:
+            return PRICE_TO_TIER[price_id]
+    return None
 
 
-@app.route('/create-checkout-session', methods=['POST'])
+@app.route("/create-checkout-session", methods=["POST"])
 def create_checkout_session():
+    stripe.api_key = _get_stripe_key()
     data = request.json or {}
-    tier = data.get('tier', 'scout').strip().lower()
-    customer_email = data.get('email')
+    tier = (data.get("tier") or "scout").strip().lower()
+    customer_email = data.get("email")
 
     price_mapping = {
         "scout": os.getenv("STRIPE_PRICE_SCOUT"),
         "radar": os.getenv("STRIPE_PRICE_RADAR"),
-        "sentinel": os.getenv("STRIPE_PRICE_SENTINEL")
+        "sentinel": os.getenv("STRIPE_PRICE_SENTINEL"),
     }
 
     price_id = price_mapping.get(tier)
     if not price_id:
-        return jsonify({'error': f'Stripe Price ID for tier "{tier}" is not configured in Heroku environment variables.'}), 500
+        return jsonify({
+            "error": f'Stripe Price ID for tier "{tier}" is not configured in Heroku environment variables.'
+        }), 500
 
     try:
         checkout_session = stripe.checkout.Session.create(
             customer_email=customer_email if customer_email else None,
-            line_items=[{
-                'price': price_id,
-                'quantity': 1,
-            }],
-            mode='subscription',
-            success_url='https://angelldataintelligence--shadow-scanner.retool.app/dashboard?session_id={CHECKOUT_SESSION_ID}',
-            cancel_url='https://angelldataintelligence--shadow-scanner.retool.app/pricing',
+            line_items=[{"price": price_id, "quantity": 1}],
+            mode="subscription",
+            success_url="https://angelldataintelligence--shadow-scanner.retool.app/dashboard?session_id={CHECKOUT_SESSION_ID}",
+            cancel_url="https://angelldataintelligence--shadow-scanner.retool.app/pricing",
         )
-        return jsonify({'url': checkout_session.url}), 200
+        return jsonify({"url": checkout_session.url}), 200
     except Exception as e:
         print("STRIPE CHECKOUT ERROR:", traceback.format_exc())
-        return jsonify({'error': str(e)}), 500
+        return jsonify({"error": str(e)}), 500
 
 
 # =====================================================================
 # STRIPE WEBHOOK ROUTE
 # =====================================================================
 
-@app.route('/stripe-webhook', methods=['POST'])
+@app.route("/stripe-webhook", methods=["POST"])
 def stripe_webhook():
     payload = request.get_data(as_text=False)
-    sig_header = request.headers.get('Stripe-Signature')
+    sig_header = request.headers.get("Stripe-Signature")
 
-    event = None
+    live_webhook_secret = os.getenv("LIVE_STRIPE_WEBHOOK_SECRET")
+    test_webhook_secret = os.getenv("TEST_STRIPE_WEBHOOK_SECRET")
     secrets = [s for s in [live_webhook_secret, test_webhook_secret] if s]
 
+    event = None
     for secret in secrets:
         try:
             event = stripe.Webhook.construct_event(payload, sig_header, secret)
@@ -186,27 +262,36 @@ def stripe_webhook():
     if not event:
         return jsonify({"error": "Invalid signature"}), 400
 
-    event_type = event['type']
-    data_object = event['data']['object']
+    event_dict = _to_plain_dict(event)
+    event_type = event_dict.get("type")
+    raw_obj = ((event_dict.get("data") or {}).get("object"))
+    data_object = _to_plain_dict(raw_obj)
 
-    if event_type == 'checkout.session.completed':
-        customer_email = data_object.get('customer_email') or data_object.get('customer_details', {}).get('email')
-        print(f" [+] Successful checkout for: {customer_email} (customer: {data_object.get('customer')})")
+    if event_type == "checkout.session.completed":
+        customer_details = _to_plain_dict(data_object.get("customer_details"))
+        customer_email = data_object.get("customer_email") or customer_details.get("email")
+        print(
+            f" [+] Successful checkout for: {customer_email} "
+            f"(customer: {data_object.get('customer')})"
+        )
 
-    elif event_type == 'customer.subscription.updated':
+    elif event_type == "customer.subscription.updated":
         tier = _extract_tier_from_subscription(data_object)
-        status = data_object.get('status')
-        cancel_at_period_end = data_object.get('cancel_at_period_end')
-        cancel_at = data_object.get('cancel_at')
+        status = data_object.get("status")
+        cancel_at_period_end = data_object.get("cancel_at_period_end")
+        cancel_at = data_object.get("cancel_at")
         print(
             f" [+] Subscription updated: {data_object.get('id')} | "
             f"tier={tier} | status={status} | "
             f"cancel_at_period_end={cancel_at_period_end} | cancel_at={cancel_at}"
         )
 
-    elif event_type == 'customer.subscription.deleted':
+    elif event_type == "customer.subscription.deleted":
         tier = _extract_tier_from_subscription(data_object)
-        print(f" [+] Subscription deleted/cancelled: {data_object.get('id')} | tier={tier}")
+        print(
+            f" [+] Subscription deleted/cancelled: {data_object.get('id')} | "
+            f"tier={tier}"
+        )
 
     return jsonify({"status": "success"}), 200
 
@@ -215,8 +300,9 @@ def stripe_webhook():
 # STRIPE BILLING PORTAL ROUTE
 # =====================================================================
 
-@app.route('/create-portal-session', methods=['POST'])
+@app.route("/create-portal-session", methods=["POST"])
 def create_portal_session():
+    stripe.api_key = _get_stripe_key()
     expected_key = os.getenv("INTERNAL_API_KEY")
     if expected_key:
         provided_key = request.headers.get("X-API-Key")
@@ -224,7 +310,7 @@ def create_portal_session():
             return jsonify({"error": "Unauthorized"}), 401
 
     data = request.get_json() or {}
-    email = (data.get('email') or '').strip()
+    email = (data.get("email") or "").strip()
 
     if not email:
         return jsonify({"error": "Email is required"}), 400
@@ -248,5 +334,5 @@ def create_portal_session():
         return jsonify({"error": str(e)}), 500
 
 
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
