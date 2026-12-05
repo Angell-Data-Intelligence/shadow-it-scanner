@@ -119,11 +119,14 @@ PRICE_TO_TIER = {
 
 
 def _extract_tier_from_subscription(subscription):
-    items = subscription.get("items", {}).get("data", [])
-    if not items:
-        return "unknown"
-    price_id = items[0].get("price", {}).get("id")
-    return PRICE_TO_TIER.get(price_id, price_id or "unknown")
+    sub_dict = subscription.to_dict() if hasattr(subscription, "to_dict") else dict(subscription)
+    items = (sub_dict.get("items") or {}).get("data") or []
+    price_ids = []
+    for item in items:
+        price = (item or {}).get("price") or {}
+        if price.get("id"):
+            price_ids.append(price["id"])
+    # keep the rest of your tier-matching logic below using price_ids
 
 
 @app.route('/create-checkout-session', methods=['POST'])
