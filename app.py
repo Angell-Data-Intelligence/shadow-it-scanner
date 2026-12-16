@@ -81,21 +81,22 @@ def scan():
     limits = {"scout": 20, "radar": 100, "sentinel": 500}
     limit = limits.get(tier, 20)
 
-    # Cap simultaneous recon subprocesses across workers using Redis lock/counter
-    scan_lock_key = "adi:active_scans"
+    # Cap simultaneous recon subprocesses across workers using bounded Redis slot keys
     max_concurrent_scans = 2
-    acquired_slot = False
+    acquired_slot_key = None
 
     if redis_client:
         try:
-            current = redis_client.incr(scan_lock_key)
-            redis_client.expire(scan_lock_key, 60)
-            if current > max_concurrent_scans:
-                redis_client.decr(scan_lock_key)
+            for slot_num in range(1, max_concurrent_scans + 1):
+                candidate_key = f"adi:scan_slot:{slot_num}"
+                if redis_client.set(candidate_key, "1", nx=True, ex=60):
+                    acquired_slot_key = candidate_key
+                    break
+
+            if not acquired_slot_key:
                 return jsonify({
                     "error": "Scanner capacity reached. Please retry in a few seconds."
                 }), 429
-            acquired_slot = True
         except Exception as e:
             print(f"[!] Redis scan guard warning: {e}")
 
@@ -116,11 +117,9 @@ def scan():
     except subprocess.TimeoutExpired:
         return jsonify({"error": "Scan execution timed out on the server."}), 504
     finally:
-        if redis_client and acquired_slot:
+        if redis_client and acquired_slot_key:
             try:
-                val = redis_client.decr(scan_lock_key)
-                if val < 0:
-                    redis_client.set(scan_lock_key, 0)
+                redis_client.delete(acquired_slot_key)
             except Exception:
                 pass
 

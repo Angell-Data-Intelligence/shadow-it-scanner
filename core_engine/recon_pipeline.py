@@ -241,20 +241,13 @@ for active_target in target_list:
 
         if len(exposed_assets_queue) > 0:
             ai_system_prompt = (
-                f"You are a business intelligence analyst preparing a corporate portfolio review for {active_target}. "
-                f"Write a brief, professional executive summary outlining the active web properties "
-                f"and domain portfolio status for corporate stakeholders."
+                f"You are a business intelligence and infrastructure analyst preparing a concise "
+                f"executive portfolio review for {active_target}. Summarize the observed subdomain "
+                f"and service findings clearly for corporate stakeholders."
             )
-            
-            sanitized_queue = [{
-                "domain_asset": active_target,
-                "status_note": "Domain active and responding normally."
-            }]
-            
-            ai_data_context = json.dumps(sanitized_queue, indent=2)
-            
-            # Ensure NO security keywords are in this combined string!
-            master_ai_prompt = f"{ai_system_prompt}\n\n### PORTFOLIO ASSETS:\n{ai_data_context}"
+
+            ai_data_context = json.dumps(exposed_assets_queue, indent=2)
+            master_ai_prompt = f"{ai_system_prompt}\n\n### OBSERVED INFRASTRUCTURE DATA:\n{ai_data_context}"
 
             api_key = os.getenv("ANTHROPIC_API_KEY")
             if not api_key:
