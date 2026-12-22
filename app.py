@@ -1,6 +1,9 @@
 import base64
+import ipaddress
 import os
+import re
 import subprocess
+import time
 import traceback
 from urllib.parse import urlparse
 
@@ -45,6 +48,108 @@ def _to_plain_dict(obj) -> dict:
     return dict(obj)
 
 
+def _get_signature_verification_error():
+    stripe_error_mod = getattr(stripe, "error", None)
+    if stripe_error_mod is not None and hasattr(stripe_error_mod, "SignatureVerificationError"):
+        return stripe_error_mod.SignatureVerificationError
+    return getattr(stripe, "SignatureVerificationError", Exception)
+
+
+# =====================================================================
+# DOMAIN VALIDATION & RATE LIMIT HELPERS (TICKETS #15 & #16)
+# =====================================================================
+
+DOMAIN_LABEL_RE = re.compile(r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$")
+BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".arpa", ".onion")
+
+
+def validate_target_domain(raw_domain: str) -> tuple[bool, str | None, str | None]:
+    if not isinstance(raw_domain, str):
+        return False, None, "Domain must be a string."
+
+    candidate = raw_domain.strip().lower()
+    if not candidate:
+        return False, None, "Domain is required."
+
+    if any(ch in candidate for ch in (" ", "\t", "\r", "\n", ";", "&", "|", "$", "`", "\\", '"', "'")):
+        return False, None, "Domain contains invalid characters."
+
+    if "://" in candidate:
+        parsed = urlparse(candidate)
+        host = parsed.hostname or ""
+    else:
+        host = candidate.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if ":" in host and host.count(":") == 1:
+            host = host.split(":", 1)[0]
+
+    host = host.strip(".")
+    if not host or len(host) > 253 or "." not in host:
+        return False, None, "Enter a valid root or subdomain (e.g., example.com)."
+
+    if host == "localhost" or host.endswith(BLOCKED_SUFFIXES):
+        return False, None, "Internal or local domains cannot be scanned."
+
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            return False, None, "IP addresses and private/internal ranges are not allowed."
+        return False, None, "Direct IP scanning is not supported; provide a domain name."
+    except ValueError:
+        pass
+
+    labels = host.split(".")
+    if not all(DOMAIN_LABEL_RE.match(label) for label in labels):
+        return False, None, "Domain contains invalid label formatting."
+
+    tld = labels[-1]
+    if not (tld.isalpha() and len(tld) >= 2) and not tld.startswith("xn--"):
+        return False, None, "Domain must end with a valid TLD."
+
+    return True, host, None
+
+
+def get_client_ip(req) -> str:
+    forwarded = req.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return req.remote_addr or "unknown"
+
+
+def check_scan_rate_limit(
+    redis_client,
+    client_key: str,
+    limit: int = 10,
+    window_seconds: int = 60,
+) -> tuple[bool, int]:
+    if not redis_client:
+        return True, 0
+
+    window_bucket = int(time.time() // window_seconds)
+    redis_key = f"adi:rl:scan:{client_key}:{window_bucket}"
+
+    try:
+        pipe = redis_client.pipeline()
+        pipe.incr(redis_key)
+        pipe.expire(redis_key, window_seconds + 5)
+        count, _ = pipe.execute()
+
+        if int(count) > limit:
+            elapsed = int(time.time()) % window_seconds
+            retry_after = max(1, window_seconds - elapsed)
+            return False, retry_after
+        return True, 0
+    except Exception as exc:
+        print(f"[!] Redis rate limit warning: {exc}")
+        return True, 0
+
+
 # =====================================================================
 # HEALTH CHECK ROUTE
 # =====================================================================
@@ -72,11 +177,27 @@ def health_check():
 @app.route("/scan", methods=["POST"])
 def scan():
     data = request.json or {}
-    domain = (data.get("domain") or "").strip()
+    raw_domain = data.get("domain")
     tier = (data.get("tier") or "scout").strip().lower()
 
-    if not domain:
-        return jsonify({"error": "Missing required parameter: domain"}), 400
+    allowed, retry_after = check_scan_rate_limit(
+        redis_client,
+        get_client_ip(request),
+        limit=10,
+        window_seconds=60,
+    )
+    if not allowed:
+        resp = jsonify({
+            "error": "Rate limit exceeded. Please retry shortly.",
+            "retry_after": retry_after,
+        })
+        resp.status_code = 429
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
+    is_valid, domain, err = validate_target_domain(raw_domain)
+    if not is_valid:
+        return jsonify({"error": err}), 400
 
     limits = {"scout": 20, "radar": 100, "sentinel": 500}
     limit = limits.get(tier, 20)
@@ -148,19 +269,22 @@ def scan():
 
 @app.route("/download", methods=["GET", "POST"])
 def download():
-    domain = (request.args.get("domain") or (request.json or {}).get("domain") or "").strip()
-
-    if not domain:
-        return jsonify({"error": "Missing required parameter: domain"}), 400
+    raw_domain = request.args.get("domain") or (request.get_json(silent=True) or {}).get("domain")
+    is_valid, domain, err = validate_target_domain(raw_domain)
+    if not is_valid:
+        return jsonify({"error": err}), 400
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    outputs_dir = os.path.join(base_dir, "core_engine", "data_outputs")
+    outputs_dir = os.path.realpath(os.path.join(base_dir, "core_engine", "data_outputs"))
 
     if not os.path.exists(outputs_dir):
         return jsonify({"error": "Data outputs directory not found"}), 404
 
     matched_filename = f"{domain}_executive_risk_report.pdf"
-    pdf_path = os.path.join(outputs_dir, matched_filename)
+    pdf_path = os.path.realpath(os.path.join(outputs_dir, matched_filename))
+
+    if os.path.commonpath([outputs_dir, pdf_path]) != outputs_dir:
+        return jsonify({"error": "Invalid report path"}), 400
 
     if os.path.exists(pdf_path):
         with open(pdf_path, "rb") as f:
@@ -243,6 +367,7 @@ def create_checkout_session():
 def stripe_webhook():
     payload = request.get_data(as_text=False)
     sig_header = request.headers.get("Stripe-Signature")
+    sig_error_cls = _get_signature_verification_error()
 
     live_webhook_secret = os.getenv("LIVE_STRIPE_WEBHOOK_SECRET")
     test_webhook_secret = os.getenv("TEST_STRIPE_WEBHOOK_SECRET")
@@ -253,7 +378,7 @@ def stripe_webhook():
         try:
             event = stripe.Webhook.construct_event(payload, sig_header, secret)
             break
-        except stripe.error.SignatureVerificationError:
+        except sig_error_cls:
             continue
         except ValueError:
             return jsonify({"error": "Invalid payload"}), 400
