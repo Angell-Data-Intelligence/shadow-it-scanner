@@ -6,7 +6,14 @@ import subprocess
 import time
 import traceback
 from urllib.parse import urlparse
+import uuid
 
+from domain_auth import (
+    is_demo_allowlisted,
+    issue_dns_challenge,
+    log_scan_authorisation,
+    verify_dns_txt_ownership,
+)
 from flask import Flask, jsonify, request, send_file
 import redis
 import stripe
@@ -171,14 +178,47 @@ def health_check():
 
 
 # =====================================================================
-# SCAN ROUTE (WITH REDIS CONCURRENCY GUARD & SAFE PATH HANDLING)
+# DOMAIN VERIFICATION ROUTES (TICKET #42)
+# =====================================================================
+
+@app.route("/domain-verification/challenge", methods=["POST"])
+def domain_verification_challenge():
+    data = request.get_json(silent=True) or {}
+    is_valid, domain, err = validate_target_domain(data.get("domain"))
+    if not is_valid:
+        return jsonify({"error": err}), 400
+    return jsonify(issue_dns_challenge(redis_client, domain)), 200
+
+
+@app.route("/domain-verification/verify", methods=["POST"])
+def domain_verification_verify():
+    data = request.get_json(silent=True) or {}
+    is_valid, domain, err = validate_target_domain(data.get("domain"))
+    if not is_valid:
+        return jsonify({"error": err}), 400
+
+    verified, reason = verify_dns_txt_ownership(redis_client, domain)
+    status_code = 200 if verified else 400
+    return jsonify({
+        "domain": domain,
+        "verified": verified,
+        "reason": reason,
+    }), status_code
+
+
+# =====================================================================
+# SCAN ROUTE (RATE LIMIT, VALIDATION, AUTH GATE & REDIS SLOT GUARD)
 # =====================================================================
 
 @app.route("/scan", methods=["POST"])
 def scan():
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     raw_domain = data.get("domain")
     tier = (data.get("tier") or "scout").strip().lower()
+
+    is_valid, domain, err = validate_target_domain(raw_domain)
+    if not is_valid:
+        return jsonify({"error": err}), 400
 
     allowed, retry_after = check_scan_rate_limit(
         redis_client,
@@ -195,12 +235,37 @@ def scan():
         resp.headers["Retry-After"] = str(retry_after)
         return resp
 
-    is_valid, domain, err = validate_target_domain(raw_domain)
-    if not is_valid:
-        return jsonify({"error": err}), 400
-
     limits = {"scout": 20, "radar": 100, "sentinel": 500}
     limit = limits.get(tier, 20)
+
+    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    caller_ip = get_client_ip(request)
+    provided_api_key = request.headers.get("X-API-Key")
+
+    if is_demo_allowlisted(domain, provided_api_key):
+        auth_method = "demo_allowlist"
+        authorized, reason = True, "allowlisted_with_api_key"
+    else:
+        authorized, reason = verify_dns_txt_ownership(redis_client, domain)
+        auth_method = "dns_txt" if authorized else "denied"
+
+    log_scan_authorisation(
+        request_id=request_id,
+        caller_ip=caller_ip,
+        domain=domain,
+        tier=tier,
+        auth_method=auth_method,
+        outcome="allowed" if authorized else "denied",
+        reason=reason,
+        redis_client=redis_client,
+    )
+
+    if not authorized:
+        return jsonify({
+            "error": "Domain ownership verification required.",
+            "reason": reason,
+            "challenge_endpoint": "/domain-verification/challenge",
+        }), 403
 
     # Cap simultaneous recon subprocesses across workers using bounded Redis slot keys
     max_concurrent_scans = 2
@@ -329,7 +394,7 @@ def _extract_tier_from_subscription(subscription) -> str | None:
 @app.route("/create-checkout-session", methods=["POST"])
 def create_checkout_session():
     stripe.api_key = _get_stripe_key()
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     tier = (data.get("tier") or "scout").strip().lower()
     customer_email = data.get("email")
 
@@ -433,7 +498,7 @@ def create_portal_session():
         if provided_key != expected_key:
             return jsonify({"error": "Unauthorized"}), 401
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     email = (data.get("email") or "").strip()
 
     if not email:

@@ -7,3 +7,4 @@ stripe
 gunicorn
 redis
 rq
+dnspython
