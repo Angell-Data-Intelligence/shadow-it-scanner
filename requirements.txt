@@ -8,3 +8,4 @@ gunicorn
 redis
 rq
 dnspython
+psycopg[binary]

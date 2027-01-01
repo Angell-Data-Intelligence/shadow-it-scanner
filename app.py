@@ -7,6 +7,7 @@ import time
 import traceback
 from urllib.parse import urlparse
 import uuid
+from auth import auth_bp, init_auth_schema
 
 from domain_auth import (
     is_demo_allowlisted,
@@ -19,6 +20,12 @@ import redis
 import stripe
 
 app = Flask(__name__)
+
+app.register_blueprint(auth_bp)
+try:
+    init_auth_schema()
+except Exception as exc:
+    print(f"[!] Auth schema init warning: {exc}")
 
 # =====================================================================
 # REDIS CONNECTION POOL (TICKET #9 - BOUNDED BELOW 18 MAX CONNECTIONS)
