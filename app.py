@@ -7,15 +7,15 @@ import time
 import traceback
 from urllib.parse import urlparse
 import uuid
-from auth import auth_bp, init_auth_schema
 
+from auth import auth_bp, init_auth_schema, require_auth
 from domain_auth import (
     is_demo_allowlisted,
     issue_dns_challenge,
     log_scan_authorisation,
     verify_dns_txt_ownership,
 )
-from flask import Flask, jsonify, request, send_file
+from flask import Flask, g, jsonify, request, send_file
 import redis
 import stripe
 
@@ -372,7 +372,7 @@ def download():
 
 
 # =====================================================================
-# STRIPE CONFIGURATION & CHECKOUT SESSION ROUTE
+# STRIPE CONFIGURATION & CHECKOUT SESSION ROUTE (TICKET #35)
 # =====================================================================
 
 PRICE_TO_TIER = {
@@ -399,11 +399,16 @@ def _extract_tier_from_subscription(subscription) -> str | None:
 
 
 @app.route("/create-checkout-session", methods=["POST"])
+@require_auth
 def create_checkout_session():
     stripe.api_key = _get_stripe_key()
     data = request.get_json(silent=True) or {}
     tier = (data.get("tier") or "scout").strip().lower()
-    customer_email = data.get("email")
+
+    # Identity is strictly derived from the verified session, never request JSON.
+    user_id = g.current_user["id"]
+    customer_email = g.current_user["email"]
+    stripe_customer_id = g.current_user.get("stripe_customer_id")
 
     price_mapping = {
         "scout": os.getenv("STRIPE_PRICE_SCOUT"),
@@ -417,14 +422,21 @@ def create_checkout_session():
             "error": f'Stripe Price ID for tier "{tier}" is not configured in Heroku environment variables.'
         }), 500
 
+    session_params = {
+        "line_items": [{"price": price_id, "quantity": 1}],
+        "mode": "subscription",
+        "client_reference_id": user_id,
+        "metadata": {"user_id": user_id, "email": customer_email, "tier": tier},
+        "success_url": "https://angelldataintelligence--shadow-scanner.retool.app/dashboard?session_id={CHECKOUT_SESSION_ID}",
+        "cancel_url": "https://angelldataintelligence--shadow-scanner.retool.app/pricing",
+    }
+    if stripe_customer_id:
+        session_params["customer"] = stripe_customer_id
+    else:
+        session_params["customer_email"] = customer_email
+
     try:
-        checkout_session = stripe.checkout.Session.create(
-            customer_email=customer_email if customer_email else None,
-            line_items=[{"price": price_id, "quantity": 1}],
-            mode="subscription",
-            success_url="https://angelldataintelligence--shadow-scanner.retool.app/dashboard?session_id={CHECKOUT_SESSION_ID}",
-            cancel_url="https://angelldataintelligence--shadow-scanner.retool.app/pricing",
-        )
+        checkout_session = stripe.checkout.Session.create(**session_params)
         return jsonify({"url": checkout_session.url}), 200
     except Exception as e:
         print("STRIPE CHECKOUT ERROR:", traceback.format_exc())
@@ -493,31 +505,31 @@ def stripe_webhook():
 
 
 # =====================================================================
-# STRIPE BILLING PORTAL ROUTE
+# STRIPE BILLING PORTAL ROUTE (TICKET #35)
 # =====================================================================
 
 @app.route("/create-portal-session", methods=["POST"])
+@require_auth
 def create_portal_session():
     stripe.api_key = _get_stripe_key()
-    expected_key = os.getenv("INTERNAL_API_KEY")
-    if expected_key:
-        provided_key = request.headers.get("X-API-Key")
-        if provided_key != expected_key:
-            return jsonify({"error": "Unauthorized"}), 401
 
-    data = request.get_json(silent=True) or {}
-    email = (data.get("email") or "").strip()
-
-    if not email:
-        return jsonify({"error": "Email is required"}), 400
+    # Identity and Stripe customer come strictly from the verified session.
+    user_id = g.current_user["id"]
+    email = g.current_user["email"]
+    stripe_customer_id = g.current_user.get("stripe_customer_id")
 
     try:
-        customers = stripe.Customer.list(email=email, limit=1).data
-        if customers:
-            customer_id = customers[0].id
+        if stripe_customer_id:
+            customer_id = stripe_customer_id
         else:
-            new_customer = stripe.Customer.create(email=email)
-            customer_id = new_customer.id
+            customers = stripe.Customer.list(email=email, limit=1).data
+            if customers:
+                customer_id = customers[0].id
+            else:
+                return jsonify({
+                    "error": "No Stripe billing customer found for this account.",
+                    "user_id": user_id,
+                }), 404
 
         portal_session = stripe.billing_portal.Session.create(
             customer=customer_id,
